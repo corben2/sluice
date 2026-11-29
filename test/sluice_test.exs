@@ -390,6 +390,13 @@ defmodule SluiceTest do
     end
   end
 
+  describe "without Sluice's supervision tree" do
+    test "the supervised API explains what's missing" do
+      assert_raise ArgumentError, ~r/supervision tree/, fn -> Sluice.start(DoubleSluice, 1) end
+      assert_raise ArgumentError, ~r/supervision tree/, fn -> Sluice.list() end
+    end
+  end
+
   describe "telemetry" do
     test "emits an action start event" do
       event = [:sluice, :action, :start]

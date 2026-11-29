@@ -27,8 +27,15 @@ defmodule Sluice.Builtins do
   @doc false
   def run_sub(module, init_arg) do
     # This task is the owner: if the parent workflow stops, the task is shut
-    # down and the sub-sluice stops with it.
-    Sluice.run(module, init_arg, owner: self())
+    # down and the sub-sluice stops with it. The parent's id and pid come
+    # from the task's process dictionary, set when the action started.
+    opts =
+      case Process.get(Sluice.Server.parent_key()) do
+        nil -> [owner: self()]
+        {parent, parent_pid} -> [owner: self(), parent: parent, parent_pid: parent_pid]
+      end
+
+    Sluice.run(module, init_arg, opts)
   end
 
   defp safe_apply({module, function, args}) do
