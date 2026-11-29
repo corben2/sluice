@@ -5,12 +5,13 @@ defmodule Sluice.Builtins do
 
   @doc false
   def run_parallel(calls, opts) do
-    {names, mfas} = Enum.unzip(calls)
+    {names, _mfas} = Enum.unzip(calls)
+    context = Process.get(Sluice.Server.parent_key())
 
     results =
-      mfas
-      |> Task.async_stream(&safe_apply/1,
-        max_concurrency: Keyword.get(opts, :max_concurrency, max(length(mfas), 1)),
+      calls
+      |> Task.async_stream(&run_named(&1, context),
+        max_concurrency: Keyword.get(opts, :max_concurrency, max(length(calls), 1)),
         timeout: Keyword.get(opts, :timeout, :infinity),
         on_timeout: :kill_task,
         ordered: true
@@ -24,15 +25,35 @@ defmodule Sluice.Builtins do
     names |> Enum.zip(results) |> Map.new()
   end
 
+  # Each call in a parallel group runs in its own process, so it gets the
+  # action's context with its name added, to keep its `Sluice.action_id/0`
+  # (and any sub-sluice's id) distinct and stable.
+  defp run_named({_name, mfa}, nil), do: safe_apply(mfa)
+
+  defp run_named({name, mfa}, context) do
+    Process.put(Sluice.Server.parent_key(), %{context | path: context.path ++ [name]})
+    safe_apply(mfa)
+  end
+
   @doc false
   def run_sub(module, init_arg) do
     # This task is the owner: if the parent workflow stops, the task is shut
-    # down and the sub-sluice stops with it. The parent's id and pid come
-    # from the task's process dictionary, set when the action started.
+    # down and the sub-sluice stops with it. The child's id comes from the
+    # action, so a resumed parent that runs this action again resumes the
+    # same child rather than starting a new one.
     opts =
       case Process.get(Sluice.Server.parent_key()) do
-        nil -> [owner: self()]
-        {parent, parent_pid} -> [owner: self(), parent: parent, parent_pid: parent_pid]
+        nil ->
+          [owner: self()]
+
+        context ->
+          [
+            owner: self(),
+            id: Sluice.action_id(),
+            parent: context.id,
+            parent_pid: context.pid,
+            journal: context.journal
+          ]
       end
 
     Sluice.run(module, init_arg, opts)

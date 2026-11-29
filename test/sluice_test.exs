@@ -364,10 +364,15 @@ defmodule SluiceTest do
     end
 
     test "a sub-sluice stops when its parent stops" do
-      assert :ok = Sluice.run(AbandoningParentSluice, self())
+      test = self()
+      parent = Task.async(fn -> Sluice.run(AbandoningParentSluice, test) end)
 
+      # Watch the child while the parent is still running (it stops after
+      # its 50ms action).
       assert_receive {:child_server, child}
       ref = Process.monitor(child)
+
+      assert :ok = Task.await(parent)
       assert_receive {:DOWN, ^ref, :process, ^child, {:shutdown, :owner_down}}
     end
   end

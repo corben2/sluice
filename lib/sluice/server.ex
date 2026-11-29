@@ -16,7 +16,10 @@ defmodule Sluice.Server do
             owner_ref: reference() | nil,
             subscribers: %{reference() => {pid(), :all | :result}},
             started_at: DateTime.t(),
-            actions_started: non_neg_integer()
+            actions_started: non_neg_integer(),
+            journal: Sluice.Journal.t() | nil,
+            seq: non_neg_integer(),
+            seqs: %{Sluice.tag() => non_neg_integer()}
           }
 
   defstruct [
@@ -30,11 +33,15 @@ defmodule Sluice.Server do
     :owner_ref,
     :subscribers,
     :started_at,
-    :actions_started
+    :actions_started,
+    :journal,
+    :seq,
+    :seqs
   ]
 
-  # Process dictionary key holding `{id, pid}` of the workflow an action
-  # belongs to, so a sub-sluice started from the action knows its parent.
+  # Process dictionary key holding, inside an action's task, the workflow it
+  # belongs to: `%{id, pid, journal, seq, path}`. Sub-sluices use it to find
+  # their parent, and `Sluice.action_id/0` to build a stable key.
   @parent_key :"$sluice_id"
 
   @doc false
@@ -67,27 +74,119 @@ defmodule Sluice.Server do
   def init({sluice, init_arg}), do: init({sluice, init_arg, []})
 
   def init({sluice, init_arg, opts}) do
+    case Keyword.get(opts, :events) do
+      nil -> fresh(sluice, init_arg, opts)
+      events -> resume(sluice, events, opts)
+    end
+  end
+
+  defp fresh(sluice, init_arg, opts) do
     case sluice.init(init_arg) do
       {:next, actions, user_state} when is_list(actions) ->
         case validate_action_tags(actions, %{}) do
-          :ok -> started(sluice, user_state, opts, actions)
+          :ok -> started(sluice, init_arg, user_state, opts, actions)
           {:error, reason} -> {:stop, reason}
         end
 
       {:next, action, user_state} ->
-        started(sluice, user_state, opts, action)
+        started(sluice, init_arg, user_state, opts, [action])
 
       other ->
         other
     end
   end
 
-  defp started(sluice, user_state, opts, next) do
+  defp started(sluice, init_arg, user_state, opts, actions) do
     state = new_state(sluice, user_state, opts)
-    emit(state, {:started, sluice})
-    notify_parent(state, opts)
-    {:ok, state, {:continue, next}}
+
+    case append(state, {:started, sluice, init_arg, state.parent}) do
+      {:ok, state} ->
+        emit(state, {:started, sluice})
+        notify_parent(state, opts)
+        {:ok, state, {:continue, {:run, actions}}}
+
+      {:error, reason} ->
+        {:stop, {:journal, reason}}
+    end
   end
+
+  # Rebuilds the state from the journal: init/1 again, then every recorded
+  # output through handle_output/2, checking that each decision matches what
+  # was recorded. Actions that started but never finished are run again, and
+  # actions decided but never started are started.
+  defp resume(sluice, [{0, {:started, _module, init_arg, _parent}} | events], opts) do
+    with {:ok, actions, user_state} <- replay_init(sluice, init_arg),
+         {:ok, replayed} <-
+           replay(sluice, events, %{
+             queue: actions,
+             running: %{},
+             user_state: user_state,
+             done: nil
+           }) do
+      {last_seq, _event} = List.last([{0, nil} | events])
+      state = %{new_state(sluice, replayed.user_state, opts) | seq: last_seq + 1}
+      emit(state, {:resumed, sluice})
+      notify_parent(state, opts)
+
+      case replayed.done do
+        nil -> {:ok, state, {:continue, {:resume, replayed.running, replayed.queue}}}
+        done -> {:ok, state, {:continue, {:finish, done}}}
+      end
+    else
+      {:error, reason} -> {:stop, reason}
+    end
+  end
+
+  defp replay_init(sluice, init_arg) do
+    case sluice.init(init_arg) do
+      {:next, actions, user_state} -> {:ok, List.wrap(actions), user_state}
+      other -> {:error, {:nondeterministic, {:init, other}}}
+    end
+  end
+
+  defp replay(_sluice, [], acc), do: {:ok, acc}
+
+  defp replay(sluice, [{seq, {:action_started, tag, call}} | events], acc) do
+    case acc.queue do
+      [{^tag, ^call} | queue] ->
+        running = Map.put(acc.running, tag, {call, seq})
+        replay(sluice, events, %{acc | queue: queue, running: running})
+
+      queue ->
+        {:error, {:nondeterministic, {:expected, List.first(queue), :recorded, {tag, call}, seq}}}
+    end
+  end
+
+  defp replay(sluice, [{seq, {:action_finished, tag, output}} | events], acc) do
+    case Map.pop(acc.running, tag) do
+      {nil, _running} ->
+        {:error, {:nondeterministic, {:finished_without_start, tag, seq}}}
+
+      {_started, running} ->
+        acc = %{acc | running: running}
+
+        case sluice.handle_output({tag, output}, acc.user_state) do
+          {:next, actions, user_state} ->
+            replay(sluice, events, %{
+              acc
+              | queue: acc.queue ++ List.wrap(actions),
+                user_state: user_state
+            })
+
+          {:wait, user_state} ->
+            replay(sluice, events, %{acc | user_state: user_state})
+
+          :stop ->
+            replay(sluice, events, %{acc | done: :ok})
+
+          {:stop, result} ->
+            replay(sluice, events, %{acc | done: {:ok, result}})
+        end
+    end
+  end
+
+  defp replay(sluice, [{_seq, {:stopped, _result}} | events], acc),
+    do: replay(sluice, events, acc)
 
   defp new_state(sluice, user_state, opts) do
     {:ok, action_sup} = Task.Supervisor.start_link(strategy: :one_for_one)
@@ -117,7 +216,10 @@ defmodule Sluice.Server do
       owner_ref: owner_ref,
       subscribers: subscribers,
       started_at: DateTime.utc_now(),
-      actions_started: 0
+      actions_started: 0,
+      journal: Keyword.get(opts, :journal),
+      seq: 0,
+      seqs: %{}
     }
   end
 
@@ -131,13 +233,23 @@ defmodule Sluice.Server do
   end
 
   @impl true
-  def handle_continue(actions, state) when is_list(actions) do
-    run_actions(actions, state)
+  def handle_continue({:run, actions}, state), do: run_actions(actions, state)
+
+  def handle_continue({:resume, running, queue}, state) do
+    state =
+      running
+      |> Enum.sort_by(fn {_tag, {_call, seq}} -> seq end)
+      |> Enum.reduce(state, fn {tag, {call, seq}}, state ->
+        spawn_action(state, tag, call, seq)
+      end)
+
+    run_actions(queue, state)
   end
 
-  def handle_continue(action, state) do
-    run_action(action, state)
-  end
+  def handle_continue({:finish, :ok}, state), do: {:stop, {:shutdown, :ok}, state}
+
+  def handle_continue({:finish, {:ok, result}}, state),
+    do: {:stop, {:shutdown, {:ok, result}}, state}
 
   @impl true
   # Replies :new or :existing, so `Sluice.await/2` knows whether it may
@@ -209,8 +321,7 @@ defmodule Sluice.Server do
           call: {module, function, arity}
         })
 
-        emit(state, {:action_finished, tag, output})
-        handle_output({tag, output}, new_state)
+        finished(new_state, tag, output)
     end
   end
 
@@ -244,15 +355,46 @@ defmodule Sluice.Server do
           reason: reason
         })
 
-        output = {:exception, reason}
-        emit(state, {:action_finished, tag, output})
-        handle_output({tag, output}, new_state)
+        finished(new_state, tag, {:exception, reason})
     end
   end
 
   @impl true
   def terminate(reason, state) do
-    emit(state, {:stopped, Sluice.result(reason)})
+    result = Sluice.result(reason)
+    if final?(reason), do: _ = append(state, {:stopped, result})
+    emit(state, {:stopped, result})
+  end
+
+  # A workflow that stopped because its owner died or the system is shutting
+  # down isn't finished: leave its journal open so it can be resumed. So is
+  # one whose journal failed, since writing to it again would fail too.
+  defp final?(:shutdown), do: false
+  defp final?({:shutdown, :owner_down}), do: false
+  defp final?({:shutdown, {:journal, _reason}}), do: false
+  defp final?(:killed), do: false
+  defp final?(_reason), do: true
+
+  defp finished(state, tag, output) do
+    case append(state, {:action_finished, tag, output}) do
+      {:ok, state} ->
+        emit(state, {:action_finished, tag, output})
+        handle_output({tag, output}, %{state | seqs: Map.delete(state.seqs, tag)})
+
+      {:error, reason} ->
+        {:stop, {:shutdown, {:journal, reason}}, state}
+    end
+  end
+
+  # The sequence advances with or without a journal, so action ids are the
+  # same either way.
+  defp append(%{journal: nil} = state, _event), do: {:ok, %{state | seq: state.seq + 1}}
+
+  defp append(state, event) do
+    case Sluice.Journal.append(state.journal, state.id, state.seq, event) do
+      :ok -> {:ok, %{state | seq: state.seq + 1}}
+      {:error, reason} -> {:error, reason}
+    end
   end
 
   defp handle_output(output, state) do
@@ -270,7 +412,7 @@ defmodule Sluice.Server do
         validate_and_run_actions(actions, %{state | user_state: user_state})
 
       {:next, action, user_state} ->
-        run_action(action, %{state | user_state: user_state})
+        validate_and_run_actions([action], %{state | user_state: user_state})
     end
   end
 
@@ -308,6 +450,9 @@ defmodule Sluice.Server do
       end)
 
     case start_result do
+      {{:error, {:journal, reason}}, state} ->
+        {:stop, {:shutdown, {:journal, reason}}, state}
+
       {{:error, _reason} = error, state} ->
         {:stop, {:shutdown, error}, state}
 
@@ -316,18 +461,21 @@ defmodule Sluice.Server do
     end
   end
 
-  defp run_action(action, state) do
-    case start_action(action, state) do
-      {:ok, state} -> {:noreply, state}
-      error -> {:stop, {:shutdown, error}, state}
-    end
-  end
-
   defp start_action({tag, {_module, _function, _args}}, %{running_tags: running_tags})
        when is_map_key(running_tags, tag), do: {:error, {:duplicate_running_action_tag, tag}}
 
-  defp start_action(action, state) do
-    {tag, {module, function, args} = call} = action
+  defp start_action({tag, call}, state) do
+    seq = state.seq
+
+    case append(state, {:action_started, tag, call}) do
+      {:ok, state} -> {:ok, spawn_action(state, tag, call, seq)}
+      {:error, reason} -> {:error, {:journal, reason}}
+    end
+  end
+
+  # Runs an action's call in a task. `seq` is the action's place in the
+  # journal; a resumed action keeps the one it had.
+  defp spawn_action(state, tag, {module, function, args} = call, seq) do
     arity = length(args)
 
     emit_telemetry([:sluice, :action, :start], %{
@@ -338,15 +486,16 @@ defmodule Sluice.Server do
 
     emit(state, {:action_started, tag, {module, function, arity}})
 
-    parent = {state.id, self()}
+    context = %{id: state.id, pid: self(), journal: state.journal, seq: seq, path: []}
 
     task =
       Task.Supervisor.async_nolink(state.action_sup, fn ->
-        Process.put(@parent_key, parent)
+        Process.put(@parent_key, context)
         apply(module, function, args)
       end)
 
-    {:ok, track_action(state, task.ref, tag, call)}
+    state = track_action(state, task.ref, tag, call)
+    %{state | seqs: Map.put(state.seqs, tag, seq)}
   end
 
   defp emit(state, event) do

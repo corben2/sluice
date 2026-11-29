@@ -61,27 +61,77 @@ defmodule Sluice do
     * `:owner` - a pid the workflow belongs to. If that process exits, the
       workflow stops along with its running actions. `sub/3` sets this so a
       sub-sluice never outlives the workflow that started it.
+    * `:journal` - `{adapter, config}` to make the workflow durable (see
+      `Sluice.Journal`), or `nil` for none. Defaults to
+      `config :sluice, :journal`.
+
+  ## Durability
+
+  With a journal, running an id that already has events resumes it, from
+  the recorded `init_arg` (the one passed is ignored), and running one that
+  finished returns its recorded result without running anything.
   """
   @spec run(module(), any(), keyword()) ::
           :ok | {:ok, result :: any()} | {:error, any()}
   def run(module, init_arg, opts \\ []) do
     id = Keyword.get_lazy(opts, :id, &generate_id/0)
-    opts = Keyword.merge(opts, id: id, subscribers: [{self(), :result}])
+    journal = Sluice.Journal.resolve(opts)
 
-    started =
-      if running?() do
-        DynamicSupervisor.start_child(
-          Sluice.Supervisor,
-          {Sluice.Server, {module, init_arg, opts}}
-        )
-      else
-        Sluice.Server.start({module, init_arg, opts})
-      end
+    case prepare(module, id, journal) do
+      {:finished, result} ->
+        result
 
-    case started do
-      {:ok, pid} -> wait(id, Process.monitor(pid), :infinity)
-      {:error, {:already_started, _pid}} -> {:error, :already_started}
-      {:error, reason} -> {:error, reason}
+      {:start, extra} ->
+        opts =
+          Keyword.merge(
+            opts,
+            [id: id, journal: journal, subscribers: [{self(), :result}]] ++ extra
+          )
+
+        started =
+          if running?() do
+            DynamicSupervisor.start_child(
+              Sluice.Supervisor,
+              {Sluice.Server, {module, init_arg, opts}}
+            )
+          else
+            Sluice.Server.start({module, init_arg, opts})
+          end
+
+        case started do
+          {:ok, pid} -> wait(id, Process.monitor(pid), :infinity)
+          {:error, {:already_started, _pid}} -> {:error, :already_started}
+          {:error, reason} -> {:error, reason}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  # With a journal, an id that already has events is resumed rather than
+  # started, and one that finished returns its recorded result.
+  defp prepare(_module, _id, nil), do: {:start, []}
+
+  defp prepare(module, id, journal) do
+    case Sluice.Journal.load(journal, id) do
+      {:ok, []} ->
+        {:start, []}
+
+      {:ok, [{0, {:started, ^module, _arg, _parent}} | _] = events} ->
+        case List.last(events) do
+          {_seq, {:stopped, result}} -> {:finished, result}
+          _ -> {:start, events: events}
+        end
+
+      {:ok, [{0, {:started, other, _arg, _parent}} | _]} ->
+        {:error, {:module_mismatch, other}}
+
+      {:ok, _events} ->
+        {:error, {:journal, :corrupt}}
+
+      {:error, reason} ->
+        {:error, {:journal, reason}}
     end
   end
 
@@ -91,6 +141,10 @@ defmodule Sluice do
 
   The workflow runs until it stops or is cancelled. It isn't tied to the
   caller unless you pass `:owner`.
+
+  With a journal, starting an id that already has events resumes it (see
+  `resume/2`), and starting one that finished returns
+  `{:error, {:already_finished, result}}`.
 
   ## Options
 
@@ -106,7 +160,21 @@ defmodule Sluice do
   def start(module, init_arg, opts \\ []) do
     ensure_running!()
     id = Keyword.get_lazy(opts, :id, &generate_id/0)
+    journal = Sluice.Journal.resolve(opts)
 
+    case prepare(module, id, journal) do
+      {:finished, result} ->
+        {:error, {:already_finished, result}}
+
+      {:start, extra} ->
+        start_supervised(module, init_arg, id, Keyword.merge(opts, [journal: journal] ++ extra))
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp start_supervised(module, init_arg, id, opts) do
     subscribers =
       case Keyword.get(opts, :subscribe, false) do
         false -> []
@@ -156,9 +224,10 @@ defmodule Sluice do
 
   If the caller is subscribed (with `subscribe/1`, or `start/3`'s
   `:subscribe` option) and the result has already arrived, `await/2` returns
-  it. Otherwise, it returns `{:error, :not_found}` for a workflow that has
-  already finished, and `{:error, :timeout}` if it doesn't finish in time
-  (it keeps running).
+  it. For a workflow that has already finished, it returns the result
+  recorded in the default journal if there is one, and `{:error, :not_found}`
+  otherwise. It returns `{:error, :timeout}` if the workflow doesn't finish
+  in time (it keeps running).
   """
   @spec await(id(), timeout()) :: :ok | {:ok, any()} | {:error, any()}
   def await(id, timeout \\ :infinity) do
@@ -179,7 +248,7 @@ defmodule Sluice do
         receive do
           {:sluice, ^id, {:stopped, result}} -> result
         after
-          0 -> {:error, :not_found}
+          0 -> recorded_result(id)
         end
 
       pid ->
@@ -235,6 +304,81 @@ defmodule Sluice do
   @spec cancel(id()) :: :ok | {:error, :not_found}
   def cancel(id), do: call(id, :cancel)
 
+  @doc """
+  Resumes a durable workflow from its journal, under Sluice's supervisor.
+
+  Sluice replays the recorded outputs through the workflow to rebuild its
+  state, re-runs actions that started but never finished, and carries on.
+  Re-run actions may have run before, so actions with side effects should be
+  idempotent; `action_id/0` gives them a key that's the same on every run.
+
+  Returns `{:error, :not_found}` for an id with no journal, and
+  `{:error, {:already_finished, result}}` for one that finished.
+  """
+  @spec resume(id(), keyword()) :: {:ok, id()} | {:error, any()}
+  def resume(id, opts \\ []) do
+    ensure_running!()
+
+    case Sluice.Journal.resolve(opts) do
+      nil ->
+        {:error, :no_journal}
+
+      journal ->
+        case Sluice.Journal.load(journal, id) do
+          {:ok, []} ->
+            {:error, :not_found}
+
+          {:ok, [{0, {:started, module, arg, _parent}} | _]} ->
+            start(module, arg, Keyword.merge(opts, id: id, journal: journal))
+
+          {:ok, _events} ->
+            {:error, {:journal, :corrupt}}
+
+          {:error, reason} ->
+            {:error, {:journal, reason}}
+        end
+    end
+  end
+
+  @doc """
+  Resumes every unfinished top-level workflow in the journal, for example
+  when your application boots. Sub-sluices resume through their parents.
+
+  Returns each id with what `resume/2` returned for it.
+  """
+  @spec resume_all(keyword()) :: [{id(), {:ok, id()} | {:error, any()}}]
+  def resume_all(opts \\ []) do
+    ensure_running!()
+
+    with journal when journal != nil <- Sluice.Journal.resolve(opts),
+         {:ok, workflows} <- Sluice.Journal.incomplete(journal) do
+      for %{id: id, parent: nil} <- workflows,
+          do: {id, resume(id, Keyword.put(opts, :journal, journal))}
+    else
+      nil -> []
+      {:error, reason} -> [{nil, {:error, {:journal, reason}}}]
+    end
+  end
+
+  @doc """
+  Inside a running action, a key for it that stays the same when the action
+  is re-run after a resume: the workflow's id, the action's place in it and,
+  for calls in `parallel/3`, the call's name. Use it as an idempotency key
+  for side effects. Returns `nil` outside an action.
+  """
+  @spec action_id() :: String.t() | nil
+  def action_id do
+    case Process.get(Sluice.Server.parent_key()) do
+      nil -> nil
+      %{id: id, seq: seq, path: path} -> Enum.map_join([id, seq | path], ":", &id_part/1)
+    end
+  end
+
+  defp id_part(part) when is_binary(part) or is_atom(part) or is_integer(part),
+    do: to_string(part)
+
+  defp id_part(part), do: inspect(part)
+
   @doc false
   def generate_id do
     "sl_" <> Base.url_encode64(:rand.bytes(12), padding: false)
@@ -249,6 +393,16 @@ defmodule Sluice do
   def result(:shutdown), do: {:error, :shutdown}
   def result(:noproc), do: {:error, :not_found}
   def result(reason), do: {:error, reason}
+
+  defp recorded_result(id) do
+    with journal when journal != nil <- Sluice.Journal.resolve([]),
+         {:ok, [_ | _] = events} <- Sluice.Journal.load(journal, id),
+         {_seq, {:stopped, result}} <- List.last(events) do
+      result
+    else
+      _ -> {:error, :not_found}
+    end
+  end
 
   defp wait(id, ref, timeout) do
     receive do
