@@ -194,6 +194,75 @@ defmodule SluiceTest do
     end
   end
 
+  # Helpers for parallel/3 and sub/3
+  defmodule Calls do
+    def double(n), do: n * 2
+    def crash(_), do: raise("boom")
+    def sleep(ms), do: Process.sleep(ms)
+
+    def block(parent) do
+      send(parent, {:blocking, self()})
+      Process.sleep(:infinity)
+    end
+  end
+
+  defmodule ParallelSluice do
+    @behaviour Sluice
+
+    @impl Sluice
+    def init({calls, opts}), do: {:next, Sluice.parallel(:all, calls, opts), %{}}
+
+    @impl Sluice
+    def handle_output({:all, results}, _state), do: {:stop, results}
+  end
+
+  defmodule DoubleSluice do
+    @behaviour Sluice
+
+    @impl Sluice
+    def init(n), do: {:next, {:double, {Calls, :double, [n]}}, %{}}
+
+    @impl Sluice
+    def handle_output({:double, result}, _state), do: {:stop, result}
+  end
+
+  defmodule ParentSluice do
+    @behaviour Sluice
+
+    @impl Sluice
+    def init(n), do: {:next, Sluice.sub(:child, DoubleSluice, n), %{}}
+
+    @impl Sluice
+    def handle_output({:child, {:ok, result}}, _state), do: {:stop, {:child_said, result}}
+  end
+
+  # Runs forever, reporting its server pid so tests can watch it.
+  defmodule BlockingSluice do
+    @behaviour Sluice
+
+    @impl Sluice
+    def init(parent) do
+      send(parent, {:child_server, self()})
+      {:next, {:block, {Calls, :block, [parent]}}, %{}}
+    end
+
+    @impl Sluice
+    def handle_output(_output, _state), do: :stop
+  end
+
+  # Starts a blocking sub-sluice, then stops as soon as a short action finishes.
+  defmodule AbandoningParentSluice do
+    @behaviour Sluice
+
+    @impl Sluice
+    def init(parent) do
+      {:next, [Sluice.sub(:child, BlockingSluice, parent), {:quick, {Calls, :sleep, [50]}}], %{}}
+    end
+
+    @impl Sluice
+    def handle_output({:quick, _}, _state), do: :stop
+  end
+
   describe "run/2" do
     test "runs a single action to completion" do
       assert :ok = Sluice.run(SingleActionSluice, self())
@@ -239,6 +308,85 @@ defmodule SluiceTest do
 
     test "returns a result from sluice" do
       assert {:ok, 42} = Sluice.run(ResultSluice, 21)
+    end
+  end
+
+  describe "parallel/3" do
+    test "delivers every result together, keyed by name" do
+      calls = [a: {Calls, :double, [1]}, b: {Calls, :double, [2]}, c: {Calls, :double, [3]}]
+
+      assert {:ok, %{a: 2, b: 4, c: 6}} = Sluice.run(ParallelSluice, {calls, []})
+    end
+
+    test "accepts a map of calls" do
+      calls = %{"x" => {Calls, :double, [5]}}
+
+      assert {:ok, %{"x" => 10}} = Sluice.run(ParallelSluice, {calls, []})
+    end
+
+    test "a crashing call doesn't affect the others" do
+      calls = [ok: {Calls, :double, [4]}, bad: {Calls, :crash, [nil]}]
+
+      assert {:ok, %{ok: 8, bad: {:exception, {%RuntimeError{message: "boom"}, _}}}} =
+               Sluice.run(ParallelSluice, {calls, []})
+    end
+
+    test "reports calls that time out" do
+      calls = [fast: {Calls, :double, [1]}, slow: {Calls, :sleep, [1_000]}]
+
+      assert {:ok, %{fast: 2, slow: {:exception, :timeout}}} =
+               Sluice.run(ParallelSluice, {calls, timeout: 50})
+    end
+
+    test "runs calls concurrently" do
+      calls = for i <- 1..10, do: {i, {Calls, :sleep, [100]}}
+
+      {micros, {:ok, results}} = :timer.tc(fn -> Sluice.run(ParallelSluice, {calls, []}) end)
+
+      assert map_size(results) == 10
+      assert micros < 500_000
+    end
+
+    test "handles an empty set of calls" do
+      assert {:ok, %{}} = Sluice.run(ParallelSluice, {[], []})
+    end
+  end
+
+  describe "sub/3" do
+    test "runs another sluice as an action" do
+      assert {:ok, {:child_said, 42}} = Sluice.run(ParentSluice, 21)
+    end
+
+    test "sub-sluices can run in parallel" do
+      calls = [one: Sluice.sub(DoubleSluice, 1), two: Sluice.sub(DoubleSluice, 2)]
+
+      assert {:ok, %{one: {:ok, 2}, two: {:ok, 4}}} = Sluice.run(ParallelSluice, {calls, []})
+    end
+
+    test "a sub-sluice stops when its parent stops" do
+      assert :ok = Sluice.run(AbandoningParentSluice, self())
+
+      assert_receive {:child_server, child}
+      ref = Process.monitor(child)
+      assert_receive {:DOWN, ^ref, :process, ^child, {:shutdown, :owner_down}}
+    end
+  end
+
+  describe "run/3 :owner" do
+    test "stops the sluice when the owner exits" do
+      parent = self()
+      owner = spawn(fn -> Process.sleep(:infinity) end)
+
+      runner =
+        spawn(fn -> send(parent, {:result, Sluice.run(BlockingSluice, parent, owner: owner)}) end)
+
+      assert_receive {:child_server, server}
+      ref = Process.monitor(server)
+      Process.exit(owner, :kill)
+
+      assert_receive {:DOWN, ^ref, :process, ^server, {:shutdown, :owner_down}}
+      assert_receive {:result, {:error, :owner_down}}
+      refute Process.alive?(runner)
     end
   end
 

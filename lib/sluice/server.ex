@@ -6,10 +6,11 @@ defmodule Sluice.Server do
             action_sup: pid(),
             user_state: any(),
             monitored: %{reference() => {Sluice.tag(), {module(), fun(), pos_integer()}}},
-            running_tags: %{Sluice.tag() => reference()}
+            running_tags: %{Sluice.tag() => reference()},
+            owner_ref: reference() | nil
           }
 
-  defstruct [:sluice, :action_sup, :user_state, :monitored, :running_tags]
+  defstruct [:sluice, :action_sup, :user_state, :monitored, :running_tags, :owner_ref]
 
   def start_link(args, opts \\ []) do
     GenServer.start_link(__MODULE__, args, opts)
@@ -20,43 +21,41 @@ defmodule Sluice.Server do
   end
 
   @impl true
-  def init({sluice, init_arg}) do
+  def init({sluice, init_arg}), do: init({sluice, init_arg, []})
+
+  def init({sluice, init_arg, opts}) do
     case sluice.init(init_arg) do
       {:next, actions, user_state} when is_list(actions) ->
         case validate_action_tags(actions, %{}) do
-          :ok ->
-            {:ok, action_sup} = Task.Supervisor.start_link(strategy: :one_for_one)
-
-            state = %__MODULE__{
-              sluice: sluice,
-              action_sup: action_sup,
-              user_state: user_state,
-              monitored: %{},
-              running_tags: %{}
-            }
-
-            {:ok, state, {:continue, actions}}
-
-          {:error, reason} ->
-            {:stop, reason}
+          :ok -> {:ok, new_state(sluice, user_state, opts), {:continue, actions}}
+          {:error, reason} -> {:stop, reason}
         end
 
       {:next, action, user_state} ->
-        {:ok, action_sup} = Task.Supervisor.start_link(strategy: :one_for_one)
-
-        state = %__MODULE__{
-          sluice: sluice,
-          action_sup: action_sup,
-          user_state: user_state,
-          monitored: %{},
-          running_tags: %{}
-        }
-
-        {:ok, state, {:continue, action}}
+        {:ok, new_state(sluice, user_state, opts), {:continue, action}}
 
       other ->
         other
     end
+  end
+
+  defp new_state(sluice, user_state, opts) do
+    {:ok, action_sup} = Task.Supervisor.start_link(strategy: :one_for_one)
+
+    owner_ref =
+      case Keyword.get(opts, :owner) do
+        nil -> nil
+        owner -> Process.monitor(owner)
+      end
+
+    %__MODULE__{
+      sluice: sluice,
+      action_sup: action_sup,
+      user_state: user_state,
+      monitored: %{},
+      running_tags: %{},
+      owner_ref: owner_ref
+    }
   end
 
   @impl true
@@ -89,6 +88,13 @@ defmodule Sluice.Server do
 
         handle_output({tag, output}, new_state)
     end
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{owner_ref: ref} = state) do
+    # The process waiting on this sluice is gone, so nobody can receive the
+    # result. Stop, which also shuts down any running actions (and, through
+    # them, any sub-sluices they started).
+    {:stop, {:shutdown, :owner_down}, state}
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
