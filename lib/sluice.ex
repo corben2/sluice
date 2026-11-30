@@ -374,6 +374,18 @@ defmodule Sluice do
     end
   end
 
+  @doc """
+  Inside a running action, the id of the workflow it belongs to. Returns
+  `nil` outside an action.
+  """
+  @spec workflow_id() :: id() | nil
+  def workflow_id do
+    case Process.get(Sluice.Server.parent_key()) do
+      nil -> nil
+      %{id: id} -> id
+    end
+  end
+
   defp id_part(part) when is_binary(part) or is_atom(part) or is_integer(part),
     do: to_string(part)
 

@@ -216,8 +216,21 @@ defmodule Sluice.JournalTest do
     assert {:ok, %{one: "x:1:one", two: "x:1:two"}} = Sluice.run(ParallelIds, nil, id: "x")
   end
 
-  test "action_id/0 is nil outside an action" do
+  test "action_id/0 and workflow_id/0 are nil outside an action" do
     assert Sluice.action_id() == nil
+    assert Sluice.workflow_id() == nil
+  end
+
+  test "workflow_id/0 names the workflow an action belongs to" do
+    defmodule WhoAmI do
+      @behaviour Sluice
+      @impl Sluice
+      def init(_), do: {:next, {:me, {Sluice, :workflow_id, []}}, nil}
+      @impl Sluice
+      def handle_output({:me, id}, _), do: {:stop, id}
+    end
+
+    assert {:ok, "me"} = Sluice.run(WhoAmI, nil, id: "me")
   end
 
   test "a journal that fails stops the workflow without marking it finished" do
