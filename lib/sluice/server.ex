@@ -223,13 +223,19 @@ defmodule Sluice.Server do
     }
   end
 
-  # `sub/3` passes the parent's pid along with its id, so the child can tell
-  # the parent it started without looking it up.
+  # `sub/3` passes the parent's pid along with its id. A workflow started
+  # with only a `:parent` id finds the parent through the registry, which
+  # is running whenever the parent can be looked up by id at all.
+  defp notify_parent(%{parent: nil}, _opts), do: :ok
+
   defp notify_parent(state, opts) do
-    case Keyword.get(opts, :parent_pid) do
-      nil -> :ok
-      pid -> GenServer.cast(pid, {:child_started, state.id, state.sluice})
-    end
+    pid =
+      Keyword.get_lazy(opts, :parent_pid, fn ->
+        if Process.whereis(Sluice.Registry), do: GenServer.whereis(via(state.parent))
+      end)
+
+    if pid, do: GenServer.cast(pid, {:child_started, state.id, state.sluice})
+    :ok
   end
 
   @impl true
@@ -292,7 +298,14 @@ defmodule Sluice.Server do
     {:reply, status, state}
   end
 
+  # Cancels the workflows registered under this one first, from inside this
+  # call, so this workflow stops without reacting to their results. Each
+  # child does the same for its own children.
   def handle_call(:cancel, _from, state) do
+    if Process.whereis(Sluice.Registry) do
+      for %{id: child} <- Sluice.children(state.id), do: Sluice.cancel(child)
+    end
+
     {:stop, {:shutdown, :cancelled}, :ok, state}
   end
 

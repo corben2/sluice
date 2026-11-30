@@ -161,7 +161,9 @@ defmodule Sluice.SupervisedTest do
     assert :ok = Sluice.cancel(parent)
 
     assert {:error, :cancelled} = Task.await(awaiting)
-    assert_receive {:DOWN, ^child_ref, :process, ^child, {:shutdown, :owner_down}}
+    # The child is cancelled too (not just stopped because its owner went away),
+    # so it's recorded as finished.
+    assert_receive {:DOWN, ^child_ref, :process, ^child, {:shutdown, :cancelled}}
     assert_receive {:DOWN, ^gate_ref, :process, ^gate, _}
     # The registry drops stopped workflows a moment after they exit.
     assert eventually(fn -> Sluice.list() == [] end)
@@ -193,6 +195,50 @@ defmodule Sluice.SupervisedTest do
     assert_receive {:sluice, ^id, {:stopped, _}}
 
     assert {:error, :not_found} = Sluice.await(id)
+  end
+
+  # From inside an action, starts a GateSluice in the background under the
+  # current workflow, then waits at its own gate.
+  defmodule Launcher do
+    def launch(test) do
+      Sluice.start(Sluice.SupervisedTest.GateSluice, test,
+        id: Sluice.action_id(),
+        parent: Sluice.workflow_id()
+      )
+    end
+  end
+
+  defmodule LaunchingSluice do
+    @behaviour Sluice
+    @impl Sluice
+    def init(test), do: {:next, {:launch, {Launcher, :launch, [test]}}, test}
+    @impl Sluice
+    def handle_output({:launch, {:ok, _child}}, test),
+      do: {:next, {:gate, {Sluice.SupervisedTest.Gate, :wait, [test]}}, test}
+
+    def handle_output({:gate, _}, _), do: :stop
+  end
+
+  test "a workflow started with :parent joins the parent's tree" do
+    {:ok, parent} = Sluice.start(LaunchingSluice, self(), id: "launcher", subscribe: :all)
+
+    assert_receive {:sluice, "launcher", {:child_started, "launcher:1", GateSluice}}
+    assert [%{id: "launcher:1", parent: "launcher"}] = Sluice.children(parent)
+    assert {:ok, %{parent: "launcher"}} = Sluice.status("launcher:1")
+  end
+
+  test "cancelling a workflow cancels the ones started under it" do
+    {:ok, _} = Sluice.start(LaunchingSluice, self(), id: "launcher")
+    # Both gates: the child's and the launcher's own.
+    assert_receive {:gate, _}
+    assert_receive {:gate, _}
+    child = Enum.find_value(Sluice.list(), &(&1.id == "launcher:1" && &1.pid))
+    ref = Process.monitor(child)
+
+    assert :ok = Sluice.cancel("launcher")
+
+    assert_receive {:DOWN, ^ref, :process, ^child, {:shutdown, :cancelled}}
+    assert eventually(fn -> Sluice.list() == [] end)
   end
 
   test "lookups on unknown ids return :not_found" do

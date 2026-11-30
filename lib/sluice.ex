@@ -61,6 +61,12 @@ defmodule Sluice do
     * `:owner` - a pid the workflow belongs to. If that process exits, the
       workflow stops along with its running actions. `sub/3` sets this so a
       sub-sluice never outlives the workflow that started it.
+    * `:parent` - the id of the workflow this one runs under. It's listed by
+      `children/1` and in `status/1`, the parent's subscribers get
+      `{:child_started, id, module}`, and cancelling the parent cancels it.
+      `sub/3` sets it. To start a workflow under the current one from inside
+      an action, pass `parent: Sluice.workflow_id()`, and
+      `id: Sluice.action_id()` so a resumed parent doesn't start it twice.
     * `:journal` - `{adapter, config}` to make the workflow durable (see
       `Sluice.Journal`), or `nil` for none. Defaults to
       `config :sluice, :journal`.
@@ -298,8 +304,9 @@ defmodule Sluice do
   def children(id), do: Enum.filter(list(), &(&1.parent == id))
 
   @doc """
-  Cancels a running workflow. Its running actions, and any sub-sluices they
-  started, stop with it. Anyone awaiting it gets `{:error, :cancelled}`.
+  Cancels a running workflow and every workflow registered under it (see
+  `:parent`), deepest first. Its running actions stop with it. Anyone
+  awaiting one of them gets `{:error, :cancelled}`.
   """
   @spec cancel(id()) :: :ok | {:error, :not_found}
   def cancel(id), do: call(id, :cancel)
